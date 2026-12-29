@@ -162,7 +162,10 @@ private:
 
     float*                       bufferoutput0;
     float*                       bufferinput0;
-    float*                       _bufb;
+    // buffer for the parallel thread, it may still use it when processDsp() is done
+    static const uint32_t        MAXPARALLEL = 8192;
+    float*                       bufferparallel;
+    uint32_t                     parallelsize;
 
     double                       fRec0[2];
     double                       fRec3[2];
@@ -172,6 +175,8 @@ private:
 
     inline void processSlotB();
     inline void processConv1();
+    inline bool startParallel(uint32_t func, uint32_t n_samples, float* buf);
+    inline bool finishParallel(uint32_t n_samples, float* buf);
     inline void processBuffer();
     inline void processDsp(uint32_t n_samples, float* output);
 
@@ -194,7 +199,8 @@ inline Engine::Engine() :
     conv1(),
     bufferoutput0(NULL),
     bufferinput0(NULL),
-    _bufb(0) {
+    bufferparallel(new float[MAXPARALLEL]()),
+    parallelsize(0) {
         bufsize = 0;
         buffersize = 0;
         phaseOffset = 0;
@@ -238,6 +244,7 @@ inline Engine::~Engine(){
 
     delete[] bufferoutput0;
     delete[] bufferinput0;
+    delete[] bufferparallel;
 
     dcb->del_instance(dcb);
     cdelay->del_instance(cdelay);
@@ -397,13 +404,38 @@ void Engine::do_work_mono() {
 
 // process slotB in parallel thread
 inline void Engine::processSlotB() {
-    slotB.compute(bufsize, _bufb, _bufb);
-    if (normSlotB) slotB.normalize(bufsize, _bufb);
+    slotB.compute(parallelsize, bufferparallel, bufferparallel);
+    if (normSlotB) slotB.normalize(parallelsize, bufferparallel);
 }
 
 // process second convolver in parallel thread
 inline void Engine::processConv1() {
-    conv1.compute(bufsize, _bufb, _bufb);
+    conv1.compute(parallelsize, bufferparallel, bufferparallel);
+}
+
+// copy buf for the parallel thread and start it, return false and clear buf when it is still busy
+inline bool Engine::startParallel(uint32_t func, uint32_t n_samples, float* buf) {
+    if (!pro.getProcess() || !pro.isDone()) {
+        memset(buf, 0, n_samples*sizeof(float));
+        return false;
+    }
+    memcpy(bufferparallel, buf, n_samples*sizeof(float));
+    parallelsize = n_samples;
+    pro.setProcessor(func);
+    pro.runProcess();
+    return true;
+}
+
+// copy the result to buf, return false and clear buf when the parallel thread is late
+inline bool Engine::finishParallel(uint32_t n_samples, float* buf) {
+    pro.processWait();
+    if (!pro.isDone()) {
+        pro.cancelProcess();
+        memset(buf, 0, n_samples*sizeof(float));
+        return false;
+    }
+    memcpy(buf, bufferparallel, n_samples*sizeof(float));
+    return true;
 }
 
 // process dsp in buffered in a background thread
@@ -414,6 +446,13 @@ inline void Engine::processBuffer() {
 inline void Engine::processDsp(uint32_t n_samples, float* output)
 {
     if(n_samples<1) return;
+
+    // process bigger blocks in parts which fit into the buffer of the parallel thread
+    while (n_samples > MAXPARALLEL) {
+        processDsp(MAXPARALLEL, output);
+        output += MAXPARALLEL;
+        n_samples -= MAXPARALLEL;
+    }
 
     // basic bypass
     if (!bypass) {
@@ -470,12 +509,10 @@ inline void Engine::processDsp(uint32_t n_samples, float* output)
     }
 
     // process slot B in parallel thread
-    _bufb = bufb;
+    bool parallelStarted = false;
     if (_neuralB.load(std::memory_order_acquire) ) {
-        if ( pro.getProcess()) {
-            pro.setProcessor(0);
-            pro.runProcess();
-        } else {
+        parallelStarted = startParallel(0, n_samples, bufb);
+        if (!parallelStarted) {
             XrunCounter += 1;
             _notify_ui.store(true, std::memory_order_release);
             //lv2_log_error(&logger,"thread RT missing deadline\n");
@@ -496,8 +533,8 @@ inline void Engine::processDsp(uint32_t n_samples, float* output)
     }
 
     //wait for parallel processed slot B when needed
-    if (_neuralB.load(std::memory_order_acquire)) {
-        if (!pro.processWait()) {
+    if (parallelStarted) {
+        if (!finishParallel(n_samples, bufb)) {
             XrunCounter += 1;
             _notify_ui.store(true, std::memory_order_release);
             //lv2_log_error(&logger,"thread RT missing wait\n");
@@ -540,12 +577,10 @@ inline void Engine::processDsp(uint32_t n_samples, float* output)
     memcpy(bufb, output, n_samples*sizeof(float));
 
     // process conv1 in parallel thread
-    _bufb = bufb;
+    parallelStarted = false;
     if (!_execute.load(std::memory_order_acquire) && conv1.is_runnable()) {
-        if (pro.getProcess()) {
-            pro.setProcessor(1);
-            pro.runProcess();
-        } else {
+        parallelStarted = startParallel(1, n_samples, bufb);
+        if (!parallelStarted) {
             XrunCounter += 1;
             _notify_ui.store(true, std::memory_order_release);
             //lv2_log_error(&logger,"thread RT (conv) missing deadline\n");
@@ -564,8 +599,8 @@ inline void Engine::processDsp(uint32_t n_samples, float* output)
         conv.compute(n_samples, bufa, bufa);
 
     // wait for parallel processed conv1 when needed
-    if (!_execute.load(std::memory_order_acquire) && conv1.is_runnable()) {
-        if (!pro.processWait()) {
+    if (parallelStarted) {
+        if (!finishParallel(n_samples, bufb)) {
             XrunCounter += 1;
             _notify_ui.store(true, std::memory_order_release);
             //lv2_log_error(&logger,"thread RT (conv) missing wait\n");

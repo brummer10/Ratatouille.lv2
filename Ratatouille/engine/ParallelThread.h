@@ -144,7 +144,7 @@ public:
         : pRun(false)
          ,pWait(false)
          ,isWaiting(false)
-         ,clientCall(false)
+         ,work(NONE)
          #if __cplusplus > 201703L
          ,pWorkCond(false)
          #endif
@@ -225,7 +225,7 @@ public:
 
     // notify the thread that work is to be done
     inline void runProcess() noexcept {
-        clientCall.store(true, std::memory_order_release);
+        work.store(REQUESTED, std::memory_order_release);
         #if __cplusplus > 201703L
         pWorkCond.store(true);
         #endif
@@ -259,6 +259,17 @@ public:
         return offsetCount > 1 ? finishProcess : true;
     }
 
+    // check if the work is done, processWait() may have given up before
+    inline bool isDone() const noexcept {
+        return work.load(std::memory_order_acquire) == NONE;
+    }
+
+    // drop the work when the thread has not started it yet
+    inline void cancelProcess() noexcept {
+        int32_t expected = REQUESTED;
+        work.compare_exchange_strong(expected, NONE);
+    }
+
     // stop the thread (at least on Destruction)
     void stop() noexcept {
         if (isRunning()) {
@@ -279,7 +290,8 @@ private:
     std::atomic<bool> pRun;
     std::atomic<bool> pWait;
     std::atomic<bool> isWaiting;
-    std::atomic<bool> clientCall;
+    enum { NONE, REQUESTED, RUNNING };
+    std::atomic<int32_t> work;
 
     #if __cplusplus > 201703L
     std::atomic<bool> pWorkCond;
@@ -330,9 +342,10 @@ private:
                 #endif
                 isWaiting.store(false, std::memory_order_release);
                 pWait.store(true, std::memory_order_release);
-                if (clientCall.load(std::memory_order_acquire)) {
+                int32_t expected = REQUESTED;
+                if (work.compare_exchange_strong(expected, RUNNING)) {
                     process();
-                    clientCall.store(false, std::memory_order_release);
+                    work.store(NONE, std::memory_order_release);
                 }
                 pWait.store(false, std::memory_order_release);
             }
